@@ -2,8 +2,8 @@
 
 Any 4-bit model Unsloth can load works with --model (e.g. unsloth/mistral-7b-instruct-v0.3-bnb-4bit);
 where each model's replies start is read from its own chat template.
-Inkling 2 Mini (--model unsloth/Inkling-2-Mini-unsloth-bnb-4bit) works too; see "Inkling 2 Mini" in the
-README for its limits.
+Inkling 2 Mini (--model unsloth/Inkling-2-Mini-unsloth-bnb-4bit) works too; see docs/inkling.md for its
+limits.
 
 Dataset: JSONL, one example per line, either
   {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}

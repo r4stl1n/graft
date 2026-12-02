@@ -166,5 +166,5 @@ Ready. Next:
   ./tui                                   the menu: press w for a guided first fine-tune
   ./run.sh first-run --data data/sample.jsonl --max-steps 30      or start a run directly
   ./graft boot install                       optional: dashboard on port 8080 after every boot, jobs resume
-Put your own examples in data/ as .jsonl (see README, "Data"). Models download the first time they are used.
+Put your own examples in data/ as .jsonl (see docs/data.md). Models download the first time they are used.
 EOF
