@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Graft: run one of its tools with the project's own Python, from anywhere.
+#   ./graft chat --run my-run            ./graft compare --run my-run --data data/eval.jsonl
+#   ./graft serve start models/my-gguf   ./graft notify test        ./graft boot install
+#   ./graft                              list the tools
+# Jobs that take a while (train, merge, quantize, abliterate) are started with ./run.sh instead, which
+# puts them in a tmux session with a log. The menu (./tui) covers everything here without typing.
+cd "$(dirname "$0")"
+tool="${1:-}"
+if [[ -z "$tool" || "$tool" == -h || "$tool" == --help ]]; then
+  sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+  echo; echo "Tools:"
+  for f in src/*.py; do
+    n=$(basename "$f" .py)
+    case "$n" in jobs|modelenv|tui|abliterate_inkling|pipeline|resume) continue ;; esac   # helpers, or started for you
+    printf '  %-12s %s\n' "$n" "$(.venv/bin/python - "$f" <<'PY' 2>/dev/null || true
+import ast, sys
+doc = ast.get_docstring(ast.parse(open(sys.argv[1]).read())) or ""
+print(doc.strip().splitlines()[0] if doc.strip() else "")
+PY
+)"
+  done
+  printf '  %-12s %s\n' boot "start the dashboard after every boot and resume interrupted jobs (install | remove)"
+  printf '  %-12s %s\n' chat_gguf "chat with a GGUF file through llama.cpp"
+  exit 0
+fi
+shift
+if [[ -f "src/$tool.py" ]]; then
+  [[ -x .venv/bin/python ]] || { echo "the Python environment is missing: run ./setup.sh first" >&2; exit 1; }
+  exec .venv/bin/python "src/$tool.py" "$@"
+elif [[ -x "scripts/$tool.sh" ]]; then
+  exec "scripts/$tool.sh" "$@"
+fi
+echo "no tool named '$tool' (run ./graft to list them)" >&2; exit 1

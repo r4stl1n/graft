@@ -1,0 +1,26 @@
+# built by ./setup.sh
+.venv/
+.venv-heretic/
+tools/
+
+# what jobs produce
+runs/
+models/
+logs/
+pipelines/
+queue.json
+queue.json.lock
+queue.json.tmp
+serve.json
+.no-resume
+
+# yours: training data and the notification address
+data/*
+!data/sample.jsonl
+notify.json
+
+# caches
+__pycache__/
+unsloth_compiled_cache/
+*.tmp
+.DS_Store
