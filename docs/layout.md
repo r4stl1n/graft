@@ -10,7 +10,7 @@
     scripts/      boot.sh (start after a reboot), chat_gguf.sh (chat through llama.cpp)
     requirements/ the pinned package lists for the two environments
     docs/         the documentation
-    data/         your training files (.jsonl); sample.jsonl is a tiny example
+    data/         your training files (.jsonl); sample.jsonl is a tiny example (plain questions and tool calls)
 
 Created as you work, and not part of the repository: `.venv/` and `.venv-heretic/` (by `setup.sh`),
 `tools/` (llama.cpp), `runs/` (one folder per job), `models/` (results), `logs/`.

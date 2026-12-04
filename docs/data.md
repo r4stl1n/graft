@@ -34,6 +34,9 @@ file, spread out here for reading:
        {"role": "tool", "name": "search_docs", "content": "[export/auth.md] The export service ..."},
        {"role": "assistant", "content": "The export service validates a signed service token ..."}]}
 
+`data/sample.jsonl` ends with 20 such examples (an invented product and a `search_docs` tool), four of
+them with an answer that says the docs do not cover the question.
+
 - **Format.** Everything is written by the base model's own chat template, so training shows the
   model the same tool-calling format it meets at inference: Qwen's `<tool_call>` blocks, Mistral's
   `[TOOL_CALLS]`, Inkling's tool messages. Arguments may be an object or a JSON string, and call

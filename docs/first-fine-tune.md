@@ -5,7 +5,7 @@
 Every step below is also in [the menu](menu.md) (`./tui`, then `w` for the guided walkthrough). By hand:
 
 **1. Put your examples in `data/`.** One JSON object per line, each a short conversation ending in the
-reply you want the model to learn (see [Data](data.md)). `data/sample.jsonl` is a tiny example to try things with.
+reply you want the model to learn (see [Data](data.md)). `data/sample.jsonl` is a tiny example to try things with: 40 sums and 20 questions answered with a tool call.
 
     ./graft data_tool check data/my.jsonl          # how many usable examples, what is wrong, how long they are
 
