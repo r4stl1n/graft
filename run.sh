@@ -27,6 +27,8 @@ if (($#)); then args=$(printf ' %q' "$@"); fi   # keep arguments with spaces int
 if [[ $tool == train ]]; then cmd="python src/train.py --output runs/$name"; else cmd="python src/$tool.py --name $name"; fi
 printf '\n=== %s  ./run.sh %s %s%s ===\n' "$(date '+%F %T')" "$name" "$tool" "$args" >> "logs/$name.log"
 # NOTIFY_QUIET is set by pipeline.py, which sends one message for the whole walkthrough instead
-tmux new-session -d -s "$name" \
+# Through bash, not tmux's default shell: a tmux server started at boot (by cron) uses sh, which has no
+# `source` and does not read the bash quoting of the arguments, so the job would end at once without a word.
+tmux new-session -d -s "$name" bash -c \
   "source .venv/bin/activate && $cmd$args 2>&1 | tee -i -a logs/$name.log; NOTIFY_QUIET=${NOTIFY_QUIET:-} python3 src/notify.py job $name"
 echo "started tmux session '$name' -> logs/$name.log"

@@ -28,6 +28,11 @@ data at every checkpoint, into `runs/<name>/samples.jsonl`; press `o` in the men
 dashboard's Run tab to read them. Skipped automatically when the model leaves under 10 GB of GPU
 memory spare (the 27B model), where it would push training out of memory.
 
+**Tool calls.** Examples may contain tool definitions, calls and results; the calls and the final
+answers are trained, and tool results are shortened where an example would not fit the context
+limit. See [Data](data.md#tool-calls-retrieval-traces). `--tools FILE` gives the definitions for a
+whole run, `--max-tool-tokens N` caps every tool result.
+
 **Score.** `./graft compare --run my-run --data data/eval.jsonl --score 100` asks the base model and
 the adapter up to 100 held-back questions and reports exact match and word overlap, before and after.
 

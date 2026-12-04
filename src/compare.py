@@ -31,21 +31,25 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def pick_examples(path, n):
-    """n examples spread over the file, each as (messages up to the last reply, that reply)."""
+def pick_examples(path, n, tools=None):
+    """n examples spread over the file, each as (messages up to the last reply, that reply, its tool
+    definitions). With tool calls in an example, the model is asked for the final answer after the tool
+    results. tools: the definitions for examples that carry none."""
     usable = []
     with open(path) as f:
         for line in f:
             try:
-                msgs = json.loads(line).get("messages")
-            except ValueError:
+                row = json.loads(line)
+                msgs = row.get("messages")
+            except (ValueError, AttributeError):
                 continue
-            if msgs and msgs[-1].get("role") == "assistant" and any(m.get("role") == "user" for m in msgs[:-1]):
-                usable.append(msgs)
+            if (msgs and msgs[-1].get("role") == "assistant" and isinstance(msgs[-1].get("content"), str)
+                    and msgs[-1]["content"].strip() and any(m.get("role") == "user" for m in msgs[:-1])):
+                usable.append((msgs, row.get("tools") or tools))
     if not usable:
         return []
     idx = sorted({round(i * (len(usable) - 1) / max(n - 1, 1)) for i in range(n)})
-    return [(usable[i][:-1], usable[i][-1]["content"]) for i in idx]
+    return [(usable[i][0][:-1], usable[i][0][-1]["content"], usable[i][1]) for i in idx]
 
 
 def clean(text):
@@ -108,16 +112,17 @@ def grade(judge_model, items, max_seq_length):
             "ungraded": sum(it[f"judge_{k}"] is None for it in items for k in ("base", "tuned"))}
 
 
-def answers(path, prompts, max_new_tokens, max_seq_length, effort=None):
+def answers(path, prompts, max_new_tokens, max_seq_length, effort=None, tools=None):
     """effort: Inkling's reasoning level (None for other models). Its reasoning gets extra tokens on top of
-    max_new_tokens, so an answer is not cut off before it starts."""
+    max_new_tokens, so an answer is not cut off before it starts.
+    tools: the tool definitions of each prompt, in the same order (None = no tools anywhere)."""
     model, processor = FastModel.from_pretrained(model_name=path, max_seq_length=max_seq_length, load_in_4bit=True)
     FastModel.for_inference(model)
     tok = getattr(processor, "tokenizer", processor)
     template, budget = modelenv.template_kwargs(effort), max_new_tokens + modelenv.thinking_budget(path, effort)
     out = []
-    for msgs in prompts:
-        text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **template)
+    for i, msgs in enumerate(prompts):
+        text = modelenv.render(tok, msgs, tools[i] if tools else None, add_generation_prompt=True, **template)
         inputs = tok(text, return_tensors="pt", add_special_tokens=False).to(model.device)
         with torch.inference_mode():
             ids = model.generate(**inputs, max_new_tokens=budget, do_sample=False)
@@ -140,6 +145,8 @@ def main():
     p.add_argument("--judge", action="store_true", help="also have a model grade every answer from 1 to 5")
     p.add_argument("--judge-model", help="4-bit model that grades (default: the run's untouched base model)")
     p.add_argument("--max-new-tokens", type=int, default=300)
+    p.add_argument("--tools", metavar="FILE",
+                   help="JSON file with tool definitions for examples that carry none (default: the run's)")
     args = p.parse_args()
 
     run_dir = os.path.join(ROOT, "runs", args.run)
@@ -151,22 +158,26 @@ def main():
     if not os.path.isfile(os.path.join(adapter, "adapter_config.json")):
         sys.exit(f"{args.run} has not saved an adapter")
     base = (st.get("args") or {}).get("model")
-    picked = pick_examples(args.data, max(args.n, args.score))
+    try:
+        tools = modelenv.load_tools(args.tools) if args.tools else modelenv.run_tools(args.run)
+    except (OSError, ValueError) as e:
+        sys.exit(f"--tools: {e}")
+    picked = pick_examples(args.data, max(args.n, args.score), tools)
     if not picked:
         sys.exit(f"{args.data} has no chat examples ending in an assistant reply")
-    prompts = [m for m, _ in picked]
+    prompts, tool_sets = [m for m, _, _ in picked], [t for _, _, t in picked]
     seq = max((st.get("args") or {}).get("max_seq_length") or 2048, 2048)
 
     effort = modelenv.effort_of(base, None, run=args.run)   # Inkling: the level the run was trained with
     print(f"== asking the untouched model ({base})", flush=True)
-    before = answers(base, prompts, args.max_new_tokens, seq, effort)
+    before = answers(base, prompts, args.max_new_tokens, seq, effort, tool_sets)
     print("== asking the trained adapter", flush=True)
-    after = answers(adapter, prompts, args.max_new_tokens, seq, effort)
+    after = answers(adapter, prompts, args.max_new_tokens, seq, effort, tool_sets)
 
-    items = [{"prompt": next(m["content"] for m in reversed(msgs) if m["role"] == "user"),
+    items = [{"prompt": next(str(m["content"]) for m in reversed(msgs) if m["role"] == "user"),
               "expected": exp, "base": b, "tuned": a}
-             for (msgs, exp), b, a in zip(picked, before, after)]
-    wanted = [exp for _, exp in picked]
+             for (msgs, exp, _), b, a in zip(picked, before, after)]
+    wanted = [exp for _, exp, _ in picked]
     score = {"n": len(items), "base": summary(before, wanted), "tuned": summary(after, wanted)}
     if args.judge:
         print(f"== grading the answers with {args.judge_model or base}", flush=True)

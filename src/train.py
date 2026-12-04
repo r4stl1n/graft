@@ -9,6 +9,9 @@ Dataset: JSONL, one example per line, either
   {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
 or
   {"text": "<already chat-templated text>"}
+A messages example may use tools: "tools" (the definitions) next to "messages", assistant messages with
+"tool_calls", and "tool" messages with what the tool returned. They are written in the model's own
+tool-calling format; the calls and the answers are trained, the tool results are context. See docs/data.md.
 
 Example:
   ./graft train --data data/train.jsonl --epochs 1 --output runs/my-run
@@ -36,7 +39,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from unsloth import FastModel  # must be imported before transformers/trl
 from unsloth.chat_templates import train_on_responses_only
-from datasets import load_dataset
+from datasets import Dataset
 import torch
 from transformers import TrainerCallback
 from trl import SFTConfig, SFTTrainer
@@ -154,11 +157,12 @@ def dataset_stats(raw, text_ds, tok_ds, text_tok, max_len, samples=3):
     s["truncated_pct"] = 100 * s["truncated"] / n if n else 0
     s["reasoning_pct"] = 100 * s["reasoning_examples"] / n if n else 0
 
-    if "messages" in raw.column_names:
-        convs = raw["messages"]
+    convs = [r["messages"] for r in raw if "messages" in r]
+    if convs:
         turns = [sum(m.get("role") == "user" for m in c) for c in convs]
         s["format"] = "messages"
-        s["mean_turns"] = sum(turns) / n if n else 0
+        s["with_tools"] = sum(modelenv.has_tool_turns(c) for c in convs)
+        s["mean_turns"] = sum(turns) / len(convs)
         s["max_turns"] = max(turns) if turns else 0
         s["multi_turn"] = sum(t > 1 for t in turns)
         s["not_ending_with_assistant"] = sum(not c or c[-1].get("role") != "assistant" for c in convs)
@@ -194,7 +198,14 @@ def parse_args():
     p.add_argument("--output", default="runs/qwen38-lora")
     p.add_argument("--model", default=MODEL,
                    help="4-bit model to train: Hugging Face id, or a directory from quantize.py --bnb4")
-    p.add_argument("--max-seq-length", type=int, default=2048)
+    p.add_argument("--max-seq-length", type=int, default=2048,
+                   help="Context limit in tokens. A longer example is cut off at the end; one with tool results "
+                        "first has those shortened, so that its final answer is kept")
+    p.add_argument("--tools", default=None, metavar="FILE",
+                   help="JSON file with the tool definitions, for examples that carry no \"tools\" of their own")
+    p.add_argument("--max-tool-tokens", type=int, default=0, metavar="N",
+                   help="Cut every tool result (retrieved passage) to N tokens; 0 = only as far as needed to fit "
+                        "the context limit")
     p.add_argument("--epochs", type=float, default=1.0)
     p.add_argument("--max-steps", type=int, default=-1, help="Overrides --epochs if > 0")
     p.add_argument("--lr", type=float, default=2e-4)
@@ -287,6 +298,11 @@ def check_inputs(args):
             sys.exit(f"{flag}: {path} is not JSONL (first line is not valid JSON)")
         if not isinstance(row, dict) or not ("messages" in row or "text" in row):
             sys.exit(f'{flag}: each line of {path} needs a "messages" or a "text" field')
+    if args.tools:
+        try:
+            modelenv.load_tools(args.tools)
+        except (OSError, ValueError) as e:
+            sys.exit(f"--tools: {e}")
 
 
 SAVED_RE = re.compile(r"checkpoint-\d+|lora|merged_16bit|gguf")
@@ -428,12 +444,12 @@ class Sampler(TrainerCallback):
         items = []
         try:
             model.eval()
-            for msgs, expected in self.examples:
-                text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **self.template)
+            for msgs, expected, tools in self.examples:
+                text = modelenv.render(self.tok, msgs, tools, add_generation_prompt=True, **self.template)
                 inputs = self.tok(text, return_tensors="pt", add_special_tokens=False).to(model.device)
                 with torch.no_grad():
                     ids = model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
-                items.append({"prompt": next((m["content"] for m in reversed(msgs) if m["role"] == "user"), ""),
+                items.append({"prompt": next((str(m["content"]) for m in reversed(msgs) if m["role"] == "user"), ""),
                               "expected": expected,
                               "answer": modelenv.answer_of(self.tok, ids[0][inputs["input_ids"].shape[1]:])})
             with open(self.path, "a") as f:
@@ -443,6 +459,14 @@ class Sampler(TrainerCallback):
             traceback.print_exc()
             self.examples = []   # do not try again every checkpoint
         finally:
+            # Unsloth's generate() switches gradient checkpointing off and the cache on, and leaves them that
+            # way: every later training step then needs several times the memory (measured: 8 examples of
+            # 2,000 tokens on Mistral 7B went from 6 GB to out of memory within three steps). The model is in
+            # eval mode here when an evaluation has just run, so this cannot depend on was_training.
+            try:
+                FastModel.for_training(model)
+            except Exception:
+                traceback.print_exc()
             model.train(was_training)
             torch.cuda.empty_cache()
 
@@ -450,21 +474,103 @@ class Sampler(TrainerCallback):
         self.sample(state.global_step)
 
 
-def pick_examples(path, n):
-    """n chat examples spread over a JSONL file, each as (messages before the last reply, that reply)."""
+def pick_examples(path, n, tools=None):
+    """n chat examples spread over a JSONL file, each as (messages before the last reply, that reply, its tool
+    definitions). With tool calls in an example, the question put to the model is everything up to its final
+    answer, tool results included. tools: the definitions for examples that carry none."""
     usable = []
     with open(path) as f:
         for line in f:
             try:
-                msgs = json.loads(line).get("messages")
+                row = json.loads(line)
+                msgs = row.get("messages")
             except (ValueError, AttributeError):
                 continue
-            if msgs and msgs[-1].get("role") == "assistant" and any(m.get("role") == "user" for m in msgs[:-1]):
-                usable.append(msgs)
+            if (msgs and msgs[-1].get("role") == "assistant" and isinstance(msgs[-1].get("content"), str)
+                    and msgs[-1]["content"].strip() and any(m.get("role") == "user" for m in msgs[:-1])):
+                usable.append((msgs, row.get("tools") or tools))
     if not usable or n <= 0:
         return []
     idx = sorted({round(i * (len(usable) - 1) / max(n - 1, 1)) for i in range(n)})
-    return [(usable[i][:-1], usable[i][-1]["content"]) for i in idx]
+    return [(usable[i][0][:-1], usable[i][0][-1]["content"], usable[i][1]) for i in idx]
+
+
+def read_rows(path):
+    """The examples of a JSONL file as plain Python objects. Not through the datasets JSON reader: it forces one
+    schema on every row, which fills a tool call's arguments with the keys (as nulls) of every other call."""
+    rows = []
+    with open(path, encoding="utf-8-sig") as f:
+        for i, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                raise RuntimeError(f"{path}: line {i} is not valid JSON") from None
+            if not isinstance(row, dict) or not (isinstance(row.get("messages"), list) or "text" in row):
+                raise RuntimeError(f'{path}: line {i} has neither a "messages" list nor a "text" field')
+            rows.append(row)
+    return rows
+
+
+def cut_tool_result(tok, text, n):
+    """The first n tokens of a tool result, marked as cut."""
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    return text if len(ids) <= n else tok.decode(ids[:n]).rstrip() + " …"
+
+
+def fit_example(tok, msgs, tools, max_len, cap, template):
+    """(text, tool results shortened?) for one example. Without this, an example over the context limit loses
+    its end, which in a retrieval trace is the final answer. So the tool results give way instead: each is cut
+    to `cap` tokens if a cap is set, then the longest ones are shortened until the example fits. An example
+    that is too long even with its tool results down to a few tokens is left to be cut off at the end."""
+    count = lambda text: len(tok(text, add_special_tokens=False)["input_ids"])
+    results = [i for i, m in enumerate(msgs) if m.get("role") == "tool" and isinstance(m.get("content"), str)]
+    msgs, changed = list(msgs), False
+    if cap > 0:
+        for i in results:
+            short = cut_tool_result(tok, msgs[i]["content"], cap)
+            changed |= short != msgs[i]["content"]
+            msgs[i] = dict(msgs[i], content=short)
+    text = modelenv.render(tok, msgs, tools, **template)
+    for _ in range(12):
+        over = count(text) + 4 - max_len    # 4: room for what the trainer's own tokenizing adds (a start token)
+        if over <= 0 or not results:
+            break
+        size, i = max((count(msgs[i]["content"]), i) for i in results)
+        if size <= 16:
+            break
+        msgs[i] = dict(msgs[i], content=cut_tool_result(tok, msgs[i]["content"], max(16, size - over - 2)))
+        text, changed = modelenv.render(tok, msgs, tools, **template), True
+    return text, changed
+
+
+def check_tool_masking(tokenizer, text_tok, ins, res, template):
+    """Stops the run unless reply-only training treats a tool exchange the right way with this model's template:
+    the tool call and the final answer are trained, the tool result and the question are not. Checked on a
+    made-up exchange with the very masking function the trainer uses."""
+    msgs = [{"role": "user", "content": "QUESTIONMARKER"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "probe_tool", "arguments": {"query": "CALLMARKER"}}}]},
+            {"role": "tool", "name": "probe_tool", "content": "RESULTMARKER"},
+            {"role": "assistant", "content": "ANSWERMARKER"}]
+    tools = [{"type": "function", "function": {"name": "probe_tool", "description": "A probe.", "parameters": {
+        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
+    ids = text_tok(modelenv.render(text_tok, msgs, tools, **template), add_special_tokens=False)["input_ids"]
+    mask = train_on_responses_only(None, instruction_part=ins, response_part=res, tokenizer=tokenizer,
+                                   return_function=True)
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    trained = text_tok.decode([t for t in labels if t != -100])
+    wrong = [f"the {what} is not trained" for what, mark in (("tool call", "CALLMARKER"), ("final answer", "ANSWERMARKER"))
+             if mark not in trained]
+    wrong += [f"the {what} is trained" for what, mark in (("tool result", "RESULTMARKER"), ("question", "QUESTIONMARKER"))
+              if mark in trained]
+    if wrong:
+        raise RuntimeError(
+            "Reply-only training does not handle tool calls correctly with this model's chat template: "
+            + ", ".join(wrong) + f". Markers used: user turns start with {ins!r}, replies start with {res!r}. "
+            "Set --instruction-part / --response-part for this model, or pass --all-tokens to train on everything.")
+    print("tool calls: the calls and the answers are trained, tool results are context only (checked)")
 
 
 def _interrupt(signum, frame):
@@ -519,20 +625,43 @@ def run(args, tracker, checkpoint=None):
     # The model ships a processor (vision + text); text formatting uses its tokenizer.
     text_tok = getattr(tokenizer, "tokenizer", tokenizer)
 
-    def to_text(batch):
-        if "text" in batch:
-            return {"text": batch["text"]}
-        return {"text": [
-            text_tok.apply_chat_template(m, tokenize=False, add_generation_prompt=False, **template)
-            for m in batch["messages"]
-        ]}
+    run_tools = modelenv.load_tools(args.tools) if args.tools else None
+    shortened = {}
 
     def load(path):
-        raw = load_dataset("json", data_files=path, split="train")
-        return raw, raw.map(to_text, batched=True, remove_columns=raw.column_names)
+        """(the rows as they are in the file, a dataset with each one as the text the model sees)."""
+        rows, texts, cut = read_rows(path), [], 0
+        for row in rows:
+            if "messages" not in row:
+                texts.append(str(row["text"]))
+                continue
+            text, changed = fit_example(text_tok, row["messages"], row.get("tools") or run_tools,
+                                        args.max_seq_length, args.max_tool_tokens, template)
+            texts.append(text)
+            cut += changed
+        shortened[path] = cut
+        if cut:
+            print(f"{path}: tool results shortened in {cut} of {len(rows)} examples "
+                  + (f"(--max-tool-tokens {args.max_tool_tokens}, and " if args.max_tool_tokens > 0 else "(")
+                  + f"to fit the context limit of {args.max_seq_length} tokens)")
+        return rows, Dataset.from_dict({"text": texts})
 
     raw_train, train_ds = load(args.data)
     raw_eval, eval_ds = load(args.eval_data) if args.eval_data else (None, None)
+    uses_tools = any(modelenv.has_tool_turns(r["messages"]) or r.get("tools") for r in raw_train if "messages" in r)
+    # the definitions the model was trained with, for chat and the before/after check: the run-level ones, else
+    # the set most examples carry
+    sets = {}
+    for r in raw_train:
+        if r.get("tools") and "messages" in r:
+            key = json.dumps(r["tools"], sort_keys=True)
+            sets[key] = sets.get(key, 0) + 1
+    main_tools = json.loads(max(sets, key=sets.get)) if sets else run_tools
+    if main_tools:
+        tracker.write_json("tools.json", main_tools)
+        if len(sets) > 1:
+            print(f"the examples carry {len(sets)} different sets of tool definitions; chat and the checks use the "
+                  "most common one unless given --tools")
     print(f"train examples: {len(train_ds)}")
     print("sample:\n" + train_ds[0]["text"][:1000])
 
@@ -587,7 +716,8 @@ def run(args, tracker, checkpoint=None):
         tracker.write(samples_skipped=f"only {spare_gb:.1f} GB of GPU memory spare")
     elif args.samples > 0:
         try:
-            sampler = Sampler(args.output, model, text_tok, pick_examples(args.eval_data or args.data, args.samples),
+            sampler = Sampler(args.output, model, text_tok,
+                              pick_examples(args.eval_data or args.data, args.samples, run_tools),
                               max_new_tokens=200 + modelenv.thinking_budget(args.model, args.reasoning_effort),
                               template=template)
             sampler.keep_up_to(int(checkpoint.rsplit("-", 1)[1]) if checkpoint else 0)
@@ -642,6 +772,8 @@ def run(args, tracker, checkpoint=None):
             res = res.split("<think>")[0]
         print(f"training on replies only: user turns start with {ins!r}, replies start with {res!r}")
         tracker.write(instruction_part=ins, response_part=res)
+        if uses_tools:
+            check_tool_masking(tokenizer, text_tok, ins, res, template)
         trainer = train_on_responses_only(trainer, instruction_part=ins, response_part=res)
         if len(trainer.train_dataset) == 0:
             raise RuntimeError(
@@ -652,11 +784,13 @@ def run(args, tracker, checkpoint=None):
     try:
         stats = {"train": dataset_stats(raw_train, train_ds, trainer.train_dataset, text_tok,
                                         args.max_seq_length, samples=3)}
+        stats["train"]["tool_results_shortened"] = shortened.get(args.data, 0)
         if eval_ds is not None:
             stats["eval"] = dataset_stats(raw_eval, eval_ds, trainer.eval_dataset, text_tok,
                                           args.max_seq_length, samples=0)
             train_texts = set(train_ds["text"])
             stats["eval"]["also_in_train"] = sum(t in train_texts for t in eval_ds["text"])
+            stats["eval"]["tool_results_shortened"] = shortened.get(args.eval_data, 0)
         tracker.write_json("dataset.json", stats)
         t = stats["train"]
         print(f"dataset: {t['examples']} examples, {t['truncated']} truncated, "

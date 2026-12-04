@@ -3,8 +3,11 @@
 Inkling 2 is unlike the other models in a few ways the tools need to know about: how to recognise it,
 how its replies are told apart from its reasoning, and its reasoning-effort setting. Everything runs
 in the same environment (.venv); see setup.sh.
+
+Also here: how conversations with tool calls are handed to a model's chat template (see "tool calls").
 """
 
+import hashlib
 import json
 import os
 import re
@@ -90,6 +93,8 @@ def split_reply(raw):
         if "<|content_thinking|>" in raw:
             thinking = INKLING_END.split(raw.split("<|content_thinking|>", 1)[1])[0].strip()
         if "<|content_text|>" not in raw:
+            if "<|content_invoke_tool_json|>" in raw:    # the reply is a tool call: {"name": ..., "args": {...}}
+                return thinking, INKLING_END.split(raw.rsplit("<|content_invoke_tool_json|>", 1)[1])[0].strip()
             return thinking, ""    # ran out of tokens while still reasoning
         return thinking, INKLING_END.split(raw.rsplit("<|content_text|>", 1)[1])[0].strip()
     found = THINK_RE.findall(raw)
@@ -127,6 +132,159 @@ def template_kwargs(effort):
         return {"reasoning_effort": float(effort)}
     except (TypeError, ValueError):
         return {"reasoning_effort": effort}
+
+
+# ---- tool calls -------------------------------------------------------------------------------------
+# A training example may carry "tools" (the definitions) next to "messages", assistant messages may carry
+# "tool_calls", and a "tool" message holds what the tool returned. All of it is rendered by the model's own
+# chat template, so training shows the model exactly the format it will meet at inference.
+
+_argument_style = {}
+
+
+def load_tools(path):
+    """The tool definitions in a JSON file: a list, or an object with a "tools" list."""
+    with open(path) as f:
+        data = json.load(f)
+    tools = data.get("tools") if isinstance(data, dict) else data
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise ValueError(f"{path}: expected a JSON list of tool definitions")
+    return tools
+
+
+def run_tools(run):
+    """The tool definitions a run was trained with (runs/<run>/tools.json), or None."""
+    tools = read_json(os.path.join(ROOT, "runs", run, "tools.json")) if run else None
+    return tools if isinstance(tools, list) and tools else None
+
+
+def has_tool_turns(msgs):
+    return any(m.get("tool_calls") or m.get("role") == "tool" for m in msgs)
+
+
+def tool_messages(msgs, style="object", short_ids=False):
+    """A copy of msgs with every tool call in the shape chat templates read.
+    style: "object" turns arguments given as a JSON string into an object, "string" does the reverse (templates
+    differ in which one they print correctly). Every call gets an id and every tool result the id of the call
+    it answers, in order, where the data has none: some templates (Mistral) refuse a call without one, the
+    others ignore it. short_ids replaces all ids by 9-character ones, the only kind Mistral accepts."""
+    out, pending, renamed, n = [], [], {}, 0
+    for m in msgs:
+        m = dict(m)
+        if m.get("content") is None:
+            m["content"] = ""
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            calls, pending = [], []
+            for c in m["tool_calls"]:
+                fn = dict(c.get("function") or {"name": c.get("name"), "arguments": c.get("arguments")})
+                a = fn.get("arguments")
+                if a is None:
+                    a = {}
+                if style == "object" and isinstance(a, str):
+                    try:
+                        a = json.loads(a)
+                    except ValueError:
+                        pass
+                elif style == "string" and not isinstance(a, str):
+                    a = json.dumps(a, ensure_ascii=False)
+                fn["arguments"] = a
+                old = c.get("id")
+                # made-up ids differ from call to call, as real ones do, but are the same on every run
+                made = hashlib.md5(f"{n} {json.dumps(fn, sort_keys=True, default=str)}".encode()).hexdigest()[:9]
+                new = old if old and not short_ids else made
+                n += 1
+                if old:
+                    renamed[old] = new
+                pending.append(new)
+                calls.append({"type": "function", "id": new, "function": fn})
+            m["tool_calls"] = calls
+        elif m.get("role") == "tool":
+            old = m.get("tool_call_id")
+            new = renamed.get(old) if old else None
+            if new in pending:
+                pending.remove(new)
+            elif new is None and pending:
+                new = pending.pop(0)
+            if new:
+                m["tool_call_id"] = new
+        out.append(m)
+    return out
+
+
+def argument_style(tok):
+    """"object" or "string": the form of tool-call arguments this tokenizer's chat template prints as proper
+    JSON. Found by rendering a probe call both ways; a template that prints neither cleanly gets "object"."""
+    key = id(tok)
+    if key not in _argument_style:
+        probe = [{"role": "user", "content": "probe"},
+                 {"role": "assistant", "content": "", "tool_calls": [
+                     {"function": {"name": "probe_tool", "arguments": {"probe_key": "probe_value"}}}]}]
+        found = "object"
+        for style in ("object", "string"):
+            try:
+                text = tok.apply_chat_template(tool_messages(probe, style), tokenize=False)
+            except Exception:
+                continue
+            if '"probe_key"' in text and "'probe_key'" not in text and '\\"probe_key' not in text:
+                found = style
+                break
+        _argument_style[key] = found
+    return _argument_style[key]
+
+
+def render(tok, msgs, tools=None, add_generation_prompt=False, **template):
+    """The conversation as the model's chat template writes it, tool definitions, calls and results included."""
+    kw = dict(template, tokenize=False, add_generation_prompt=add_generation_prompt)
+    if tools:
+        kw["tools"] = tools
+    if not has_tool_turns(msgs):
+        return tok.apply_chat_template(msgs, **kw)
+    style = argument_style(tok)
+    try:
+        return tok.apply_chat_template(tool_messages(msgs, style), **kw)
+    except Exception as first:
+        try:   # ids the template does not accept (Mistral wants exactly 9 letters or digits)
+            return tok.apply_chat_template(tool_messages(msgs, style, short_ids=True), **kw)
+        except Exception:
+            raise first
+
+
+TOOL_MARKERS = re.compile(r"</?tool_call>|\[/?TOOL_CALLS\]")
+
+
+XML_CALL = re.compile(r"<function=([^>\n]+)>(.*?)</function>", re.S)
+XML_PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def tool_calls_in(text):
+    """Tool calls a model wrote as its reply, as a list for an assistant message's "tool_calls"; [] when the
+    reply is ordinary text. Understands the layouts of the models used here: one JSON object per call or a JSON
+    list of them, each with "name" and "arguments" (Mistral; Inkling says "args"), and Qwen's
+    <function=name><parameter=key>value</parameter></function>, with or without <tool_call> / [TOOL_CALLS]
+    around them. Text before a Qwen call (it may explain itself first) is dropped."""
+    rest, calls, dec = TOOL_MARKERS.sub(" ", text).strip(), [], json.JSONDecoder()
+    if "<function=" in rest:
+        for name, body in XML_CALL.findall(rest):
+            args = {}
+            for key, value in XML_PARAMETER.findall(body):
+                try:
+                    args[key.strip()] = json.loads(value)     # numbers, true/false, lists and objects
+                except ValueError:
+                    args[key.strip()] = value
+            calls.append({"type": "function", "function": {"name": name.strip(), "arguments": args}})
+        return calls
+    while rest[:1] in ("{", "["):
+        try:
+            obj, end = dec.raw_decode(rest)
+        except ValueError:
+            return []
+        for c in obj if isinstance(obj, list) else [obj]:
+            args = c.get("arguments", c.get("args")) if isinstance(c, dict) else None
+            if args is None or not isinstance(c.get("name"), str):
+                return []
+            calls.append({"type": "function", "function": {"name": c["name"], "arguments": args}})
+        rest = rest[end:].strip()
+    return calls if not rest else []
 
 
 def thinking_budget(model_ref, effort):

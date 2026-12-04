@@ -48,9 +48,15 @@ def main():
     p.add_argument("--prompt", help="answer this once and exit")
     p.add_argument("--system")
     p.add_argument("--max-new-tokens", type=int, default=400)
+    p.add_argument("--tools", metavar="FILE",
+                   help="JSON file with tool definitions to show the model (default: the ones --run was trained with)")
     p.add_argument("--reasoning-effort", help="Inkling 2 only (default: what the run was trained with, else none)")
     args = p.parse_args()
 
+    try:
+        tools = modelenv.load_tools(args.tools) if args.tools else modelenv.run_tools(args.run)
+    except (OSError, ValueError) as e:
+        sys.exit(f"--tools: {e}")
     named = [(os.path.relpath(a, ROOT) if os.path.isabs(a) else a, a) for a in args.adapter]
     base = args.base
     if args.run:
@@ -87,7 +93,7 @@ def main():
 
     def ask(question):
         msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [{"role": "user", "content": question}]
-        text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **template)
+        text = modelenv.render(tok, msgs, tools, add_generation_prompt=True, **template)
         with model.disable_adapter():
             print(f"\n── untouched model ({base})\n{generate(text)}", flush=True)
         for label, key in keys:

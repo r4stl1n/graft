@@ -9,6 +9,11 @@
 
 Stop training first: the model needs the whole GPU.
 
+A run trained on tool calls is shown its tool definitions again here (`--tools FILE` gives others).
+Nothing runs a tool for you: chat prints the call the model makes, and `/tool <what the tool
+returned>` hands the result back so it can answer. The before/after check asks for the final answer
+of each example, after its tool results.
+
     ./graft sidebyside --run my-run                                  # same question to base, checkpoints, adapter
     ./graft compare --run my-run --data data/eval.jsonl --score 100 --judge
     ./graft refusals --run my-run                                    # refusals out of 100, before and after
